@@ -1,0 +1,327 @@
+package app.ardesk;
+
+import android.content.*;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.*;
+import android.os.*;
+import android.view.*;
+import android.webkit.*;
+import android.widget.*;
+import androidx.activity.ComponentActivity;
+import androidx.camera.core.*;
+import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.camera.view.PreviewView;
+import com.google.mediapipe.framework.image.*;
+import com.google.mediapipe.tasks.components.containers.NormalizedLandmark;
+import com.google.mediapipe.tasks.core.*;
+import com.google.mediapipe.tasks.vision.core.RunningMode;
+import com.google.mediapipe.tasks.vision.handlandmarker.*;
+import java.util.*;
+import java.util.concurrent.Executors;
+
+public class Main extends ComponentActivity implements SensorEventListener {
+  static class Win { LinearLayout v; WebView web; String id; float yaw, pitch, s = 1; boolean lock; }
+  static class Hand { PointF[] p; PointF c, at, still; boolean pinch, done, palmDone; long t0, palmT; int mode; Win w; float x0, y0, yaw0, pitch0; long down; Stroke line; String side = ""; }
+  static class Stroke { int color; List<float[]> pts = new ArrayList<>(); }
+
+  final List<Win> wins = new ArrayList<>();
+  final Hand[] hands = {new Hand(), new Hand()};
+  final List<Stroke> strokes = new ArrayList<>();
+  FrameLayout root, world, menu; LinearLayout palette, keys; Overlay overlay; PreviewView preview;
+  HandLandmarker tracker; Bitmap frame; SharedPreferences prefs;
+  float yaw, pitch, roll, base = Float.NaN, d, duoDist, duoScale; Win duo; Hand owner; boolean drawing; int ink = Color.GREEN; long lastTs;
+
+  int dp(float v) { return (int) (v * d); }
+
+  @Override public void onCreate(Bundle b) {
+    super.onCreate(b);
+    d = getResources().getDisplayMetrics().density;
+    prefs = getSharedPreferences("layout", 0);
+    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN);
+    root = new FrameLayout(this); preview = new PreviewView(this); world = new FrameLayout(this); overlay = new Overlay(this);
+    root.addView(preview); root.addView(world);
+    buildWindows(); buildUi();
+    root.addView(overlay); setContentView(root);
+    if (checkSelfPermission(android.Manifest.permission.CAMERA) == 0) start();
+    else requestPermissions(new String[]{android.Manifest.permission.CAMERA}, 1);
+  }
+  @Override public void onRequestPermissionsResult(int c, String[] p, int[] r) {
+    super.onRequestPermissionsResult(c, p, r);
+    if (r.length > 0 && r[0] == 0) start(); else toast("Camera permission is needed");
+  }
+  void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+  /* ---------- windows ---------- */
+  GradientDrawable round(int color, float r) { GradientDrawable g = new GradientDrawable(); g.setColor(color); g.setCornerRadius(dp(r)); return g; }
+  TextView button(String text, Runnable run) {
+    TextView t = new TextView(this); t.setText(text); t.setTextColor(Color.WHITE); t.setTextSize(13); t.setGravity(Gravity.CENTER);
+    t.setPadding(dp(11), dp(7), dp(11), dp(7)); t.setBackground(round(0xE62C2C30, 20)); t.setOnClickListener(v -> run.run()); return t;
+  }
+  LinearLayout row(View... views) {
+    LinearLayout l = new LinearLayout(this); l.setGravity(Gravity.CENTER);
+    for (View v : views) { LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2); p.setMargins(dp(3), dp(3), dp(3), dp(3)); l.addView(v, p); }
+    return l;
+  }
+  Win win(String id, int w, int h, float yaw0, float pitch0, boolean open) {
+    Win x = new Win(); x.id = id; x.v = new LinearLayout(this); x.v.setOrientation(LinearLayout.VERTICAL);
+    x.v.setBackground(round(0xE61C1C1E, 18)); x.v.setPadding(dp(8), dp(4), dp(8), 0); x.v.setClickable(true);
+    x.yaw = prefs.getFloat(id + "y", yaw0); x.pitch = prefs.getFloat(id + "p", pitch0); x.s = prefs.getFloat(id + "s", 1); x.lock = prefs.getBoolean(id + "l", false);
+    TextView title = new TextView(this); title.setText(id); title.setTextColor(Color.WHITE);
+    LinearLayout top = row(title, button("−", () -> x.s = Math.max(.5f, x.s - .15f)), button("+", () -> x.s = Math.min(2.5f, x.s + .15f)),
+      button("📌", () -> { x.lock = !x.lock; toast(x.lock ? "Locked" : "Unlocked"); }), button("×", () -> open(x, false)));
+    x.v.addView(top);
+    x.web = new WebView(this);
+    WebSettings s = x.web.getSettings(); s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true); s.setMediaPlaybackRequiresUserGesture(false);
+    x.web.setWebChromeClient(new WebChromeClient());
+    x.web.setWebViewClient(new WebViewClient() {
+      @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) { return !r.getUrl().toString().startsWith("http"); }
+    });
+    x.v.addView(x.web, new LinearLayout.LayoutParams(dp(w), dp(h)));
+    TextView bar = new TextView(this); bar.setText("▬▬▬"); bar.setTextColor(Color.LTGRAY); bar.setGravity(Gravity.CENTER);
+    x.v.addView(bar, new LinearLayout.LayoutParams(-1, dp(26)));
+    world.addView(x.v, new FrameLayout.LayoutParams(-2, -2)); wins.add(x);
+    x.v.setVisibility(prefs.getBoolean(id + "o", open) ? View.VISIBLE : View.GONE);
+    return x;
+  }
+  void page(Win w, String html) { w.web.loadDataWithBaseURL("https://app.ardesk", "<meta name=viewport content='width=device-width'><body style='margin:0;background:#1c1c1e;color:#fff;font:14px sans-serif'>" + html, "text/html", "utf-8", null); }
+  void load(Win w) {
+    if (w.id.equals("YouTube")) w.web.loadUrl("https://m.youtube.com/watch?v=aqz-KE-bpKQ");
+    else if (w.id.equals("Markets")) w.web.loadUrl("https://s.tradingview.com/widgetembed/?theme=dark&interval=D&symbol=NASDAQ%3ANVDA");
+    else if (w.id.equals("Maps")) w.web.loadUrl("https://www.openstreetmap.org/#map=11/19.07/72.88");
+    else if (w.id.equals("Spotify")) page(w, "<iframe src='https://open.spotify.com/embed/playlist/37i9dQZF1DXcBWIGoYBM5M' width=100% height=232 frameborder=0 allow='autoplay; encrypted-media'></iframe>");
+    else if (w.id.equals("Hand controls")) page(w, "<p style='padding:8px;line-height:1.7'><b>Point</b> and hold to click<br><b>Pinch</b> to click, pinch and drag to scroll<br><b>Pinch and hold</b> or pinch the bar to move<br><b>Two hands pinching</b> to resize<br><b>Open palm</b> held still for menu</p>");
+    else page(w, "<div style='padding:10px'><h1 id=t></h1><h2 id=w></h2></div><script>setInterval(()=>t.textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),1000);fetch('https://api.open-meteo.com/v1/forecast?latitude=19.07&longitude=72.88&current=temperature_2m').then(r=>r.json()).then(j=>w.textContent='Mumbai '+Math.round(j.current.temperature_2m)+'°')</script>");
+  }
+  void open(Win w, boolean on) {
+    if (on) { if (w.v.getVisibility() != View.VISIBLE) load(w); w.v.setVisibility(View.VISIBLE); w.v.bringToFront(); w.yaw = yaw; w.pitch = pitch; }
+    else { w.v.setVisibility(View.GONE); w.web.loadUrl("about:blank"); }
+  }
+  void js(Win w, String code) { w.web.evaluateJavascript("(()=>{const v=document.querySelector('video');if(v){" + code + "}})()", null); }
+  void buildWindows() {
+    Win yt = win("YouTube", 360, 215, -14, 0, true);
+    yt.v.addView(row(button("-10s", () -> js(yt, "v.currentTime-=10")), button("Play/Pause", () -> js(yt, "v.paused?v.play():v.pause()")),
+      button("+10s", () -> js(yt, "v.currentTime+=10")), button("Sound", () -> js(yt, "v.muted=!v.muted;v.volume=1")),
+      button("Search", () -> keys.setVisibility(View.VISIBLE)), button("Shorts", () -> yt.web.loadUrl("https://m.youtube.com/shorts"))), yt.v.getChildCount() - 1);
+    win("Markets", 330, 240, 22, 0, true);
+    win("Hand controls", 270, 170, 55, 8, false);
+    win("Clock", 200, 130, 40, -18, false);
+    win("Maps", 330, 220, -50, 0, false);
+    win("Spotify", 300, 240, -80, 0, false);
+    for (Win w : wins) if (w.v.getVisibility() == View.VISIBLE) load(w);
+  }
+
+  /* ---------- menu, side buttons, palette, keyboard ---------- */
+  void add(View v, int w, int h, int gravity) { FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(w, h, gravity); p.setMargins(dp(8), dp(8), dp(8), dp(8)); root.addView(v, p); }
+  void buildUi() {
+    LinearLayout side = row(button("Menu", () -> menu.setVisibility(View.VISIBLE)), button("✎ Draw", () -> setDraw(true)), button("◎", () -> base = Float.NaN));
+    side.setOrientation(LinearLayout.VERTICAL); add(side, -2, -2, Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+    menu = new FrameLayout(this);
+    for (int i = 0; i <= wins.size(); i++) {
+      final Win w = i < wins.size() ? wins.get(i) : null; double a = i * 2 * Math.PI / wins.size() - Math.PI / 2;
+      TextView t = button(w == null ? "Close" : w.id, () -> { if (w != null) open(w, true); menu.setVisibility(View.GONE); });
+      t.setBackground(round(0xF01C1C1E, 40)); menu.addView(t, new FrameLayout.LayoutParams(dp(76), dp(76), Gravity.CENTER));
+      if (w != null) { t.setTranslationX((float) Math.cos(a) * dp(112)); t.setTranslationY((float) Math.sin(a) * dp(112)); }
+    }
+    menu.setVisibility(View.GONE); add(menu, dp(310), dp(310), Gravity.CENTER);
+    palette = new LinearLayout(this); palette.setOrientation(LinearLayout.VERTICAL); palette.setBackground(round(0xE61C1C1E, 24)); palette.setPadding(dp(8), dp(8), dp(8), dp(8));
+    for (int c : new int[]{0xFF6CFF5A, 0xFFFFD23F, 0xFFFF2E93, 0xFF49E3FF}) {
+      View v = new View(this); v.setBackground(round(c, 30)); v.setOnClickListener(x -> ink = c);
+      LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(36), dp(36)); p.setMargins(0, dp(3), 0, dp(3)); palette.addView(v, p);
+    }
+    palette.addView(button("Undo", () -> { if (!strokes.isEmpty()) strokes.remove(strokes.size() - 1); }));
+    palette.addView(button("Clear", () -> strokes.clear())); palette.addView(button("Done", () -> setDraw(false)));
+    palette.setVisibility(View.GONE); add(palette, -2, -2, Gravity.LEFT | Gravity.CENTER_VERTICAL);
+    keys = new LinearLayout(this); keys.setOrientation(LinearLayout.VERTICAL); keys.setBackground(round(0xF010131C, 18));
+    TextView typed = new TextView(this); typed.setTextColor(Color.WHITE); typed.setTextSize(18); typed.setHint("Search YouTube"); typed.setHintTextColor(Color.GRAY); typed.setPadding(dp(12), dp(4), 0, 0); keys.addView(typed);
+    for (String line : new String[]{"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"}) {
+      LinearLayout l = new LinearLayout(this); l.setGravity(Gravity.CENTER);
+      for (char c : line.toCharArray()) l.addView(button("" + c, () -> typed.append("" + c)), new LinearLayout.LayoutParams(dp(46), dp(38)));
+      keys.addView(l);
+    }
+    keys.addView(row(button("Close", () -> keys.setVisibility(View.GONE)), button("   Space   ", () -> typed.append(" ")),
+      button("⌫", () -> { CharSequence s = typed.getText(); if (s.length() > 0) typed.setText(s.subSequence(0, s.length() - 1)); }),
+      button("Search", () -> { open0(wins.get(0)); wins.get(0).web.loadUrl("https://m.youtube.com/results?search_query=" + android.net.Uri.encode(typed.getText().toString())); typed.setText(""); keys.setVisibility(View.GONE); })));
+    keys.setVisibility(View.GONE); add(keys, dp(490), -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+  }
+  void open0(Win w) { w.v.setVisibility(View.VISIBLE); w.v.bringToFront(); }
+  void setDraw(boolean on) { drawing = on; palette.setVisibility(on ? View.VISIBLE : View.GONE); }
+
+  /* ---------- camera and hand tracking ---------- */
+  HandLandmarker create(Delegate g) {
+    return HandLandmarker.createFromOptions(this, HandLandmarker.HandLandmarkerOptions.builder()
+      .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand.task").setDelegate(g).build())
+      .setRunningMode(RunningMode.LIVE_STREAM).setNumHands(2)
+      .setResultListener((r, in) -> { Bitmap bmp = BitmapExtractor.extract(in); runOnUiThread(() -> onHands(r, bmp)); }).build());
+  }
+  void start() {
+    try { tracker = create(Delegate.GPU); } catch (Exception e) { tracker = create(Delegate.CPU); }
+    var future = ProcessCameraProvider.getInstance(this);
+    future.addListener(() -> {
+      try {
+        ProcessCameraProvider cp = future.get();
+        Preview pv = new Preview.Builder().setTargetAspectRatio(AspectRatio.RATIO_16_9).build();
+        pv.setSurfaceProvider(preview.getSurfaceProvider());
+        ImageAnalysis an = new ImageAnalysis.Builder().setTargetResolution(new android.util.Size(960, 540))
+          .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888).build();
+        an.setAnalyzer(Executors.newSingleThreadExecutor(), img -> {
+          Bitmap bmp = img.toBitmap(); int rot = img.getImageInfo().getRotationDegrees();
+          if (rot != 0) { Matrix m = new Matrix(); m.postRotate(rot); bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true); }
+          img.close();
+          long ts = Math.max(lastTs + 1, SystemClock.uptimeMillis()); lastTs = ts;
+          tracker.detectAsync(new BitmapImageBuilder(bmp).build(), ts);
+        });
+        cp.unbindAll(); cp.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, pv, an);
+      } catch (Exception e) { toast("Camera failed: " + e.getMessage()); }
+    }, getMainExecutor());
+  }
+
+  /* ---------- gestures ---------- */
+  static float dist(PointF a, PointF b) { return (float) Math.hypot(a.x - b.x, a.y - b.y); }
+  float scaleOf(PointF[] p) { return Math.max(dist(p[0], p[9]), dist(p[5], p[17]) * 1.4f); }
+  void touch(int action, long down, PointF c) {
+    MotionEvent e = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, c.x, c.y, 0);
+    e.setSource(InputDevice.SOURCE_TOUCHSCREEN); root.dispatchTouchEvent(e); e.recycle();
+  }
+  Win under(PointF c) {
+    if (menu.getVisibility() == View.VISIBLE || keys.getVisibility() == View.VISIBLE) return null;
+    for (int i = world.getChildCount() - 1; i >= 0; i--) {
+      View v = world.getChildAt(i); if (v.getVisibility() != View.VISIBLE) continue;
+      float[] p = {c.x, c.y}; Matrix m = new Matrix(); v.getMatrix().invert(m); m.mapPoints(p);
+      if (p[0] >= 0 && p[1] >= 0 && p[0] < v.getWidth() && p[1] < v.getHeight()) for (Win w : wins) if (w.v == v) return w;
+    }
+    return null;
+  }
+  boolean onBar(Win w, PointF c) { float[] p = {c.x, c.y}; Matrix m = new Matrix(); w.v.getMatrix().invert(m); m.mapPoints(p); return p[1] > w.v.getHeight() - dp(34); }
+  void onHands(HandLandmarkerResult r, Bitmap bmp) {
+    frame = bmp; int W = root.getWidth(), H = root.getHeight();
+    float k = Math.max(W / (float) bmp.getWidth(), H / (float) bmp.getHeight()), vw = bmp.getWidth() * k, vh = bmp.getHeight() * k;
+    for (int i = 0; i < 2; i++) {
+      Hand h = hands[i];
+      if (i >= r.landmarks().size()) { release(h, false); h.p = null; h.pinch = false; continue; }
+      List<NormalizedLandmark> l = r.landmarks().get(i); PointF[] p = new PointF[21];
+      for (int j = 0; j < 21; j++) {
+        float x = (W - vw) / 2 + l.get(j).x() * vw, y = (H - vh) / 2 + l.get(j).y() * vh;
+        if (h.p != null) { float f = Math.min(1, Math.max(.3f, (float) Math.hypot(x - h.p[j].x, y - h.p[j].y) / dp(30))); x = h.p[j].x + (x - h.p[j].x) * f; y = h.p[j].y + (y - h.p[j].y) * f; }
+        p[j] = new PointF(x, y);
+      }
+      h.p = p; h.side = r.handednesses().get(i).get(0).categoryName().equals("Left") ? "R" : "L"; gesture(h);
+    }
+    Hand a = hands[0], b = hands[1];
+    if (a.p != null && b.p != null && a.pinch && b.pinch && !drawing) {
+      if (duo == null) { duo = under(new PointF((a.c.x + b.c.x) / 2, (a.c.y + b.c.y) / 2)); if (duo != null && !duo.lock) { release(a, true); release(b, true); duoDist = dist(a.c, b.c); duoScale = duo.s; } else duo = null; }
+      if (duo != null) duo.s = Math.max(.5f, Math.min(2.5f, duoScale * dist(a.c, b.c) / Math.max(1, duoDist)));
+    } else duo = null;
+  }
+  void release(Hand h, boolean cancel) {
+    if (owner == h) { touch(cancel ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP, h.down, h.c); owner = null; }
+    h.mode = 0; h.line = null;
+  }
+  void gesture(Hand h) {
+    PointF[] p = h.p; long now = SystemClock.uptimeMillis(); float size = scaleOf(p), pr = dist(p[4], p[8]) / size;
+    boolean was = h.pinch; h.pinch = was ? pr < .55f : pr < .33f;
+    h.c = h.pinch ? new PointF((p[4].x + p[8].x) / 2, (p[4].y + p[8].y) / 2) : p[8];
+    boolean[] up = new boolean[4]; for (int i = 0; i < 4; i++) up[i] = dist(p[8 + i * 4], p[0]) > dist(p[6 + i * 4], p[0]) * 1.15f;
+    if (h.pinch && !was) {
+      h.at = h.c; h.down = now; h.w = under(h.c); float px = palette.getRight() + dp(8);
+      if (drawing && (palette.getVisibility() != View.VISIBLE || h.c.x > px) && h.c.x < root.getWidth() - dp(90)) { h.mode = 3; h.line = new Stroke(); h.line.color = ink; strokes.add(h.line); }
+      else if (h.w != null && onBar(h.w, h.c)) startMove(h);
+      else if (owner == null) { h.mode = 1; owner = h; touch(MotionEvent.ACTION_DOWN, h.down, h.c); }
+    }
+    if (h.pinch) {
+      float ppd = root.getWidth() / 65f; double a = Math.toRadians(roll);
+      if (h.mode == 1) {
+        if (h.w != null && now - h.down > 600 && dist(h.c, h.at) < dp(18)) { release(h, true); startMove(h); }
+        else touch(MotionEvent.ACTION_MOVE, h.down, h.c);
+      } else if (h.mode == 2) {
+        float dx = h.c.x - h.x0, dy = h.c.y - h.y0;
+        h.w.yaw = h.yaw0 + (float) (dx * Math.cos(a) + dy * Math.sin(a)) / ppd; h.w.pitch = h.pitch0 - (float) (dy * Math.cos(a) - dx * Math.sin(a)) / ppd;
+      } else if (h.mode == 3) {
+        float dx = h.c.x - root.getWidth() / 2f, dy = h.c.y - root.getHeight() / 2f;
+        h.line.pts.add(new float[]{yaw + (float) (dx * Math.cos(a) + dy * Math.sin(a)) / ppd, pitch - (float) (dy * Math.cos(a) - dx * Math.sin(a)) / ppd, Math.max(dp(3), size / 14)});
+      }
+    } else if (was) release(h, false);
+    /* point and hold */
+    boolean point = !h.pinch && up[0] && !up[1] && !up[2];
+    if (!point || h.at == null || dist(h.c, h.at) > dp(24)) { h.at = h.c; h.t0 = now; h.done = false; }
+    else if (!h.done && now - h.t0 > 800 && owner == null) { h.done = true; touch(MotionEvent.ACTION_DOWN, now, h.c); touch(MotionEvent.ACTION_UP, now, h.c); }
+    /* open palm */
+    boolean palm = !h.pinch && up[0] && up[1] && up[2] && up[3] && dist(p[4], p[5]) > size * .5f;
+    if (!palm || h.still == null || dist(p[9], h.still) > dp(22)) { h.still = p[9]; h.palmT = now; h.palmDone = false; }
+    else if (!h.palmDone && now - h.palmT > 900) { h.palmDone = true; menu.setVisibility(View.VISIBLE); }
+  }
+  void startMove(Hand h) { if (h.w == null || h.w.lock) { h.mode = 0; return; } h.mode = 2; h.x0 = h.c.x; h.y0 = h.c.y; h.yaw0 = h.w.yaw; h.pitch0 = h.w.pitch; h.w.v.bringToFront(); }
+
+  /* ---------- gyroscope and drawing ---------- */
+  static float wrap(float a) { return ((a % 360) + 540) % 360 - 180; }
+  @Override public void onSensorChanged(SensorEvent e) {
+    float[] R = new float[9]; SensorManager.getRotationMatrixFromVector(R, e.values);
+    float y = (float) Math.toDegrees(Math.atan2(-R[2], -R[5])), p = (float) Math.toDegrees(Math.asin(Math.max(-1, Math.min(1, -R[8]))));
+    int sign = getWindowManager().getDefaultDisplay().getRotation() == Surface.ROTATION_270 ? -1 : 1;
+    float rl = (float) Math.toDegrees(Math.atan2(-R[7] * sign, R[6] * sign));
+    if (Float.isNaN(base)) { base = y; pitch = p; }
+    float ty = wrap(y - base), f = Math.min(.8f, .15f + Math.abs(wrap(ty - yaw)) * .15f);
+    yaw += wrap(ty - yaw) * f; pitch += (p - pitch) * f; roll += wrap((Math.abs(rl) < 4 ? 0 : rl) - roll) * .2f;
+    place();
+  }
+  @Override public void onAccuracyChanged(Sensor s, int a) {}
+  float[] screenOf(float y, float p) {
+    float ppd = root.getWidth() / 65f, dx = wrap(y - yaw) * ppd, dy = (pitch - p) * ppd; double a = Math.toRadians(roll);
+    return new float[]{root.getWidth() / 2f + (float) (dx * Math.cos(a) - dy * Math.sin(a)), root.getHeight() / 2f + (float) (dx * Math.sin(a) + dy * Math.cos(a))};
+  }
+  void place() {
+    for (Win w : wins) {
+      float[] s = screenOf(w.yaw, w.pitch); View v = w.v; float fit = Math.min(1, root.getHeight() / (float) dp(380));
+      v.setTranslationX(s[0] - v.getWidth() / 2f); v.setTranslationY(s[1] - v.getHeight() / 2f); v.setScaleX(w.s * fit); v.setScaleY(w.s * fit); v.setRotation(roll);
+    }
+    overlay.invalidate();
+  }
+
+  class Overlay extends View {
+    final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    final int[][] bones = {{0,1,2,3,4},{0,5,6,7,8},{5,9,10,11,12},{9,13,14,15,16},{13,17,18,19,20},{0,17}};
+    Overlay(Context c) { super(c); paint.setStrokeCap(Paint.Cap.ROUND); }
+    @Override protected void onDraw(Canvas c) {
+      paint.setStyle(Paint.Style.STROKE);
+      for (Stroke s : strokes) for (int i = 1; i < s.pts.size(); i++) {
+        float[] a = screenOf(s.pts.get(i - 1)[0], s.pts.get(i - 1)[1]), b = screenOf(s.pts.get(i)[0], s.pts.get(i)[1]);
+        paint.setColor(s.color); paint.setAlpha(80); paint.setStrokeWidth(s.pts.get(i)[2] * 2.4f); c.drawLine(a[0], a[1], b[0], b[1], paint);
+        paint.setAlpha(255); paint.setStrokeWidth(s.pts.get(i)[2]); c.drawLine(a[0], a[1], b[0], b[1], paint);
+      }
+      for (Hand h : hands) {
+        if (h.p == null || frame == null) continue;
+        PointF[] p = h.p; float u = scaleOf(p); Path clip = new Path();
+        for (int f = 0; f < 5; f++) for (int i = 1; i < bones[f].length; i++) capsule(clip, p[bones[f][i - 1]], p[bones[f][i]], u * (f == 0 ? .17f : .13f));
+        for (int j : new int[]{1, 5, 9, 13, 17}) capsule(clip, p[0], p[j], u * .2f);
+        capsule(clip, p[0], new PointF(p[0].x * 1.8f - p[9].x * .8f, p[0].y * 1.8f - p[9].y * .8f), u * .3f);
+        float k = Math.max(getWidth() / (float) frame.getWidth(), getHeight() / (float) frame.getHeight());
+        c.save(); c.clipPath(clip); c.translate((getWidth() - frame.getWidth() * k) / 2, (getHeight() - frame.getHeight() * k) / 2); c.scale(k, k);
+        paint.setAlpha(255); c.drawBitmap(frame, 0, 0, paint); c.restore();
+        paint.setColor(0xDDFFFFFF); paint.setStrokeWidth(dp(2));
+        for (int[] b : bones) for (int i = 1; i < b.length; i++) c.drawLine(p[b[i - 1]].x, p[b[i - 1]].y, p[b[i]].x, p[b[i]].y, paint);
+        paint.setStyle(Paint.Style.FILL); for (PointF q : p) c.drawCircle(q.x, q.y, dp(3), paint);
+        paint.setStyle(Paint.Style.STROKE); paint.setColor(0xFF49E3FF); paint.setStrokeWidth(dp(3)); c.drawCircle(h.c.x, h.c.y, dp(h.pinch ? 6 : 11), paint);
+        paint.setStyle(Paint.Style.FILL); paint.setColor(0xFF49E3FF); c.drawCircle(p[0].x, p[0].y + dp(18), dp(11), paint);
+        paint.setColor(Color.BLACK); paint.setTextSize(dp(13)); paint.setTextAlign(Paint.Align.CENTER); c.drawText(h.side, p[0].x, p[0].y + dp(23), paint);
+        paint.setStyle(Paint.Style.STROKE); paint.setColor(0xFF49E3FF); paint.setStrokeWidth(dp(3));
+        long held = SystemClock.uptimeMillis() - h.t0;
+        if (!h.pinch && !h.done && held > 150 && held < 800) c.drawArc(h.c.x - dp(18), h.c.y - dp(18), h.c.x + dp(18), h.c.y + dp(18), -90, held * .45f, false, paint);
+      }
+    }
+    void capsule(Path path, PointF a, PointF b, float r) { for (int i = 0; i <= 5; i++) path.addCircle(a.x + (b.x - a.x) * i / 5, a.y + (b.y - a.y) * i / 5, r, Path.Direction.CW); }
+  }
+
+  /* ---------- lifecycle ---------- */
+  @Override protected void onResume() {
+    super.onResume(); SensorManager m = (SensorManager) getSystemService(SENSOR_SERVICE);
+    m.registerListener(this, m.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR), SensorManager.SENSOR_DELAY_GAME);
+    for (Win w : wins) w.web.onResume();
+  }
+  @Override protected void onPause() {
+    super.onPause(); ((SensorManager) getSystemService(SENSOR_SERVICE)).unregisterListener(this);
+    SharedPreferences.Editor e = prefs.edit();
+    for (Win w : wins) { w.web.onPause(); e.putFloat(w.id + "y", w.yaw).putFloat(w.id + "p", w.pitch).putFloat(w.id + "s", w.s).putBoolean(w.id + "l", w.lock).putBoolean(w.id + "o", w.v.getVisibility() == View.VISIBLE); }
+    e.apply();
+  }
+}
