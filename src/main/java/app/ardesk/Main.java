@@ -24,13 +24,13 @@ import java.util.concurrent.Executors;
 
 public class Main extends ComponentActivity implements SensorEventListener {
   static class Win { LinearLayout v; WebView web; String id; float yaw, pitch, s = 1; boolean lock; float lx = -999, ly, ls, lr; }
-  static class Hand { PointF[] p; PointF c, at, still, ps; Path clip; int ver, cv; boolean pinch, done, palmDone; long t0, palmT; int mode; Win w; float x0, y0, yaw0, pitch0; long down; Stroke line; String side = ""; }
+  static class Hand { PointF[] p; PointF c, at, still, ps, sc, st; Path clip; int ver, cv; boolean pinch, done, palmDone; long t0, palmT; int mode; Win w; float x0, y0, yaw0, pitch0; long down; Stroke line; String side = ""; }
   static class Stroke { int color; List<float[]> pts = new ArrayList<>(); }
 
   final List<Win> wins = new ArrayList<>();
   final Hand[] hands = {new Hand(), new Hand()};
   final List<Stroke> strokes = new ArrayList<>();
-  FrameLayout root, world, menu; LinearLayout palette, keys, side; FrameLayout eye; WebView eyeWeb; TextView typed; boolean vr; Consumer<String> kbGo; String eyeUrl = "";
+  FrameLayout root, world, menu; Win kw; LinearLayout palette, keys, side; FrameLayout eye; WebView eyeWeb; TextView typed; boolean vr; Consumer<String> kbGo; String eyeUrl = "";
   Handler ui = new Handler(Looper.getMainLooper());
   static final String DESK = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
   static final String AD = ".ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-ad-skip-button-container button"; Overlay overlay; PreviewView preview;
@@ -62,8 +62,8 @@ public class Main extends ComponentActivity implements SensorEventListener {
   GradientDrawable glass(float r) { GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{0xB04C4A82, 0xCC0E1220}); g.setCornerRadius(dp(r)); g.setStroke(dp(1), 0x66FFFFFF); return g; }
   GradientDrawable round(int color, float r) { GradientDrawable g = new GradientDrawable(); g.setColor(color); g.setCornerRadius(dp(r)); return g; }
   TextView button(String text, Runnable run) {
-    TextView t = new TextView(this); t.setText(text); t.setTextColor(Color.WHITE); t.setTextSize(13); t.setGravity(Gravity.CENTER);
-    t.setPadding(dp(11), dp(7), dp(11), dp(7)); t.setBackground(round(0x38FFFFFF, 20)); t.setOnClickListener(v -> run.run()); return t;
+    TextView t = new TextView(this); t.setText(text); t.setTextColor(Color.WHITE); t.setTextSize(15); t.setGravity(Gravity.CENTER);
+    t.setPadding(dp(13), dp(10), dp(13), dp(10)); t.setBackground(round(0x38FFFFFF, 20)); t.setOnClickListener(v -> run.run()); return t;
   }
   LinearLayout row(View... views) {
     LinearLayout l = new LinearLayout(this); l.setGravity(Gravity.CENTER);
@@ -75,15 +75,17 @@ public class Main extends ComponentActivity implements SensorEventListener {
     x.v.setBackground(glass(20)); x.v.setPadding(dp(8), dp(4), dp(8), 0); x.v.setClickable(true);
     x.yaw = prefs.getFloat(id + "y", yaw0); x.pitch = prefs.getFloat(id + "p", pitch0); x.s = prefs.getFloat(id + "s", 1); x.lock = prefs.getBoolean(id + "l", false);
     TextView title = new TextView(this); title.setText(ic(id) + id); title.setTextColor(Color.WHITE);
-    LinearLayout top = row(title, button("−", () -> x.s = Math.max(.5f, x.s - .15f)), button("+", () -> x.s = Math.min(2.5f, x.s + .15f)),
+    LinearLayout top = row(title, button("Smaller", () -> x.s = Math.max(.5f, x.s - .15f)), button("Bigger", () -> x.s = Math.min(2.5f, x.s + .15f)),
       button("📌", () -> { x.lock = !x.lock; toast(x.lock ? "Locked" : "Unlocked"); }), button("×", () -> open(x, false)));
     x.v.addView(top);
     x.web = new WebView(this);
     WebSettings s = x.web.getSettings(); s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true); s.setMediaPlaybackRequiresUserGesture(false);
-    x.web.setBackgroundColor(0); s.setGeolocationEnabled(true);
+    x.web.setBackgroundColor(0); s.setGeolocationEnabled(true); s.setTextZoom(id.equals("Markets") || id.equals("Clock") || id.startsWith("Hand") ? 100 : 125);
+    x.web.addJavascriptInterface(new Object() { @JavascriptInterface public void focus() { ui.post(() -> kbOpen("Search", searchFor(x))); } }, "AR");
     x.web.setWebChromeClient(new WebChromeClient() { @Override public void onGeolocationPermissionsShowPrompt(String o, GeolocationPermissions.Callback cb) { cb.invoke(o, true, false); } });
     x.web.setWebViewClient(new WebViewClient() {
       @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) { return !r.getUrl().toString().startsWith("http"); }
+      @Override public void onPageFinished(WebView v, String u) { v.evaluateJavascript("document.addEventListener('focusin',function(e){if(/INPUT|TEXTAREA/.test(e.target.tagName)){e.target.blur();AR.focus()}},true);var st=document.createElement('style');st.textContent='ytm-mealbar-promo-renderer,ytm-upsell-dialog-renderer,ytm-open-app-promo-renderer,.open-app-button{display:none!important}';document.head.appendChild(st);", null); }
     });
     x.v.addView(x.web, new LinearLayout.LayoutParams(dp(w), dp(h)));
     TextView bar = new TextView(this); bar.setText("▬▬▬"); bar.setTextColor(Color.LTGRAY); bar.setGravity(Gravity.CENTER);
@@ -96,7 +98,7 @@ public class Main extends ComponentActivity implements SensorEventListener {
   void load(Win w) {
     if (w.id.equals("YouTube")) w.web.loadUrl("https://m.youtube.com/watch?v=aqz-KE-bpKQ");
     else if (w.id.equals("Markets")) w.web.loadUrl("https://s.tradingview.com/widgetembed/?theme=dark&interval=D&symbol=NASDAQ%3ANVDA");
-    else if (w.id.equals("Maps")) w.web.loadUrl("https://www.google.com/maps/@19.07,72.88,13z?hl=en");
+    else if (w.id.equals("Maps")) w.web.loadUrl("https://www.openstreetmap.org/#map=12/19.07/72.88");
     else if (w.id.equals("Spotify")) { StringBuilder b = new StringBuilder("<style>button{margin:3px;padding:9px 13px;border:0;border-radius:18px;background:#3a3a50;color:#fff}</style>");
       for (String l : "37i9dQZF1DXcBWIGoYBM5M:Top hits,37i9dQZF1DX0XUfTFmNBRM:Hindi hits,37i9dQZF1DWWQRwui0ExPn:Lofi,37i9dQZF1DX4sWSpwq3LiO:Piano,37i9dQZF1DX0XUsuxWHRQd:Rap".split(",")) b.append("<button onclick=\"f.src='https://open.spotify.com/embed/playlist/" + l.split(":")[0] + "'\">" + l.split(":")[1] + "</button>");
       page(w, b + "<iframe id=f src='https://open.spotify.com/embed/playlist/37i9dQZF1DXcBWIGoYBM5M' width=100% height=232 frameborder=0 allow='autoplay; encrypted-media'></iframe>"); }
@@ -109,22 +111,29 @@ public class Main extends ComponentActivity implements SensorEventListener {
   }
   void js(Win w, String code) { w.web.evaluateJavascript("(()=>{const v=document.querySelector('video');if(v){" + code + "}})()", null); }
   void buildWindows() {
-    Win yt = win("YouTube", 400, 235, -14, 0, true);
+    Win yt = win("YouTube", 480, 270, -14, 0, true);
     win("Markets", 330, 240, 22, 0, true);
     win("Hand controls", 270, 170, 55, 8, false);
     win("Clock", 200, 130, 40, -18, false);
-    win("Maps", 380, 250, -50, 0, false);
-    win("Spotify", 380, 250, -80, 0, false);
+    win("Maps", 440, 290, -50, 0, false);
+    win("Spotify", 430, 270, -80, 0, false);
     extras();
     for (Win w : wins) if (w.v.getVisibility() == View.VISIBLE) load(w);
   }
 
   /* ---------- extra controls, voice, VR ---------- */
+  Consumer<String> searchFor(Win w) { return q -> { open0(w); String e = android.net.Uri.encode(q);
+    if (w.id.equals("Maps")) w.web.loadUrl("https://www.openstreetmap.org/search?query=" + e);
+    else if (w.id.equals("Spotify")) { w.web.getSettings().setUserAgentString(DESK); w.web.loadUrl("https://open.spotify.com/search/" + e); }
+    else w.web.loadUrl("https://m.youtube.com/results?search_query=" + e); }; }
+  void hideIme() { ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(root.getWindowToken(), 0); }
+  final Runnable pump = new Runnable() { public void run() { Hand o = owner; if (o == null || o.mode != 1 || o.sc == null) return;
+    o.sc = new PointF(o.sc.x + (o.st.x - o.sc.x) * .4f, o.sc.y + (o.st.y - o.sc.y) * .4f); touch(MotionEvent.ACTION_MOVE, o.down, o.sc); ui.postDelayed(this, 16); } };
   Win find(String id) { for (Win w : wins) if (w.id.equalsIgnoreCase(id)) return w; return null; }
   String ic(String id) { switch (id) { case "YouTube": return "▶ "; case "Spotify": return "🎧 "; case "Maps": return "🗺 "; case "Markets": return "📈 "; case "Clock": return "🕒 "; default: return "✋ "; } }
   void click(Win w, String sel) { w.web.evaluateJavascript("(document.querySelector('" + sel + "')||{click(){}}).click()", null); }
   void scrollBy(Win w, int dir) { w.web.evaluateJavascript("window.scrollBy(0," + dir * 420 + ")", null); }
-  void kbOpen(String hint, Consumer<String> go) { kbGo = go; typed.setHint(hint); typed.setText(""); keys.setVisibility(View.VISIBLE); }
+  void kbOpen(String hint, Consumer<String> go) { kbGo = go; typed.setHint(hint); typed.setText(""); kw.yaw = yaw; kw.pitch = pitch - 13; keys.setVisibility(View.VISIBLE); keys.bringToFront(); }
   void ytSearch(String q) { Win y = find("YouTube"); open0(y); y.web.loadUrl("https://m.youtube.com/results?search_query=" + android.net.Uri.encode(q)); }
   void extras() {
     Win yt = find("YouTube"), mp = find("Maps"), sp = find("Spotify"); int at = yt.v.getChildCount() - 1;
@@ -133,8 +142,8 @@ public class Main extends ComponentActivity implements SensorEventListener {
       button("⚙ Quality", () -> click(yt, ".ytp-settings-button")), button("Speed", () -> js(yt, "v.playbackRate=v.playbackRate>=2?1:v.playbackRate+.25"))), at);
     yt.v.addView(row(button("🔍 Search", () -> kbOpen("Search YouTube", this::ytSearch)), button("Shorts", () -> yt.web.loadUrl("https://m.youtube.com/shorts")),
       button("Home", () -> yt.web.loadUrl("https://m.youtube.com")), button("◀ Back", () -> yt.web.goBack()), button("▲", () -> scrollBy(yt, -1)), button("▼", () -> scrollBy(yt, 1))), at + 1);
-    mp.v.addView(row(button("🔍 Search", () -> kbOpen("Search Google Maps", q -> { open0(mp); mp.web.loadUrl("https://www.google.com/maps/search/" + android.net.Uri.encode(q)); })),
-      button("➕", () -> pinch(mp.web, true)), button("➖", () -> pinch(mp.web, false)), button("◀ Back", () -> mp.web.goBack())), mp.v.getChildCount() - 1);
+    mp.v.addView(row(button("🔍 Search", () -> kbOpen("Search Google Maps", q -> { open0(mp); mp.web.loadUrl("https://www.openstreetmap.org/search?query=" + android.net.Uri.encode(q)); })),
+      button("➕", () -> pinch(mp.web, true)), button("➖", () -> pinch(mp.web, false)), button("◀ Back", () -> mp.web.goBack()), button("Google Maps", () -> mp.web.loadUrl("https://www.google.com/maps/@19.07,72.88,13z?hl=en"))), mp.v.getChildCount() - 1);
     sp.v.addView(row(button("🔍 Search", () -> kbOpen("Search Spotify", q -> { open0(sp); sp.web.getSettings().setUserAgentString(DESK); sp.web.loadUrl("https://open.spotify.com/search/" + android.net.Uri.encode(q)); })),
       button("Web player", () -> { sp.web.getSettings().setUserAgentString(DESK); sp.web.loadUrl("https://open.spotify.com"); }),
       button("Playlists", () -> { sp.web.getSettings().setUserAgentString(null); load(sp); }), button("▲", () -> scrollBy(sp, -1)), button("▼", () -> scrollBy(sp, 1))), sp.v.getChildCount() - 1);
@@ -169,7 +178,7 @@ public class Main extends ComponentActivity implements SensorEventListener {
     String[][] apps = {{"youtube", "YouTube"}, {"you tube", "YouTube"}, {"spotify", "Spotify"}, {"maps", "Maps"}, {"map", "Maps"}, {"stocks", "Markets"}, {"markets", "Markets"}, {"clock", "Clock"}, {"weather", "Clock"}, {"controls", "Hand controls"}, {"help", "Hand controls"}};
     if (t.startsWith("open ") || t.startsWith("close ")) for (String[] a : apps) if (t.endsWith(a[0])) { open(find(a[1]), t.startsWith("open ")); return; }
     String pre = "^(search|find|play|watch|navigate to|directions to|show me)( for)? ";
-    if (t.matches(pre + ".*") && t.contains("map")) { open0(mp); mp.web.loadUrl("https://www.google.com/maps/search/" + android.net.Uri.encode(t.replaceAll(pre, "").replaceAll(" (on|in) (google )?maps?$", ""))); return; }
+    if (t.matches(pre + ".*") && t.contains("map")) { open0(mp); mp.web.loadUrl("https://www.openstreetmap.org/search?query=" + android.net.Uri.encode(t.replaceAll(pre, "").replaceAll(" (on|in) (google )?maps?$", ""))); return; }
     if (t.matches(pre + ".*") && t.contains("spotify")) { open0(sp); sp.web.getSettings().setUserAgentString(DESK); sp.web.loadUrl("https://open.spotify.com/search/" + android.net.Uri.encode(t.replaceAll(pre, "").replaceAll(" on spotify$", ""))); return; }
     if (t.matches(pre + ".*")) { ytSearch(t.replaceAll(pre, "").replaceAll(" on youtube$", "")); return; }
     if (t.equals("play") || t.equals("pause") || t.equals("stop")) js(yt, "v.paused?v.play():v.pause()");
@@ -191,7 +200,7 @@ public class Main extends ComponentActivity implements SensorEventListener {
   }
   void setVR(boolean on) {
     vr = on; Win y = wins.get(0); float H = root.getHeight(), sc = on ? .5f : 1f;
-    for (View v : new View[]{preview, world, menu, keys}) { v.setPivotX(0); v.setPivotY(H / 2); v.setScaleX(sc); v.setScaleY(sc); }
+    for (View v : new View[]{preview, world, menu}) { v.setPivotX(0); v.setPivotY(H / 2); v.setScaleX(sc); v.setScaleY(sc); }
     side.setVisibility(on ? View.GONE : View.VISIBLE); if (on) setDraw(false);
     if (on) { open0(y); FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(y.v.getWidth(), y.v.getHeight()); eye.setLayoutParams(p); FrameLayout.LayoutParams q = new FrameLayout.LayoutParams(y.web.getWidth(), y.web.getHeight()); q.topMargin = y.web.getTop(); q.leftMargin = y.web.getLeft(); eyeWeb.setLayoutParams(q); eyeUrl = ""; }
     eye.setVisibility(on ? View.VISIBLE : View.GONE); if (!on) eyeWeb.loadUrl("about:blank");
@@ -199,7 +208,7 @@ public class Main extends ComponentActivity implements SensorEventListener {
   }
   final Runnable tick = new Runnable() { public void run() {
     Win y = find("YouTube");
-    if (y.v.getVisibility() == View.VISIBLE) click(y, AD);
+    hideIme(); if (y.v.getVisibility() == View.VISIBLE) click(y, AD);
     if (vr) y.web.evaluateJavascript("(()=>{const v=document.querySelector('video');return v?(location.href+'|'+v.currentTime+'|'+v.paused):''})()", s -> {
       if (s == null || s.length() < 6) return; String[] a = s.replace("\"", "").split("\\|"); if (a.length < 3) return;
       if (!a[0].equals(eyeUrl)) { eyeUrl = a[0]; eyeWeb.loadUrl(a[0]); }
@@ -231,15 +240,23 @@ public class Main extends ComponentActivity implements SensorEventListener {
     typed = new TextView(this); typed.setTextColor(Color.WHITE); typed.setTextSize(18); typed.setHint("Search YouTube"); typed.setHintTextColor(Color.GRAY); typed.setPadding(dp(12), dp(4), 0, 0); keys.addView(typed);
     for (String line : new String[]{"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"}) {
       LinearLayout l = new LinearLayout(this); l.setGravity(Gravity.CENTER);
-      for (char c : line.toCharArray()) l.addView(button("" + c, () -> typed.append("" + c)), new LinearLayout.LayoutParams(dp(46), dp(38)));
+      for (char c : line.toCharArray()) l.addView(button("" + c, () -> typed.append("" + c)), new LinearLayout.LayoutParams(dp(46), dp(42)));
       keys.addView(l);
     }
     keys.addView(row(button("Close", () -> keys.setVisibility(View.GONE)), button("   Space   ", () -> typed.append(" ")),
       button("⌫", () -> { CharSequence s = typed.getText(); if (s.length() > 0) typed.setText(s.subSequence(0, s.length() - 1)); }),
       button("Search", () -> { keys.setVisibility(View.GONE); String q = typed.getText().toString(); typed.setText(""); if (kbGo != null && !q.isEmpty()) kbGo.accept(q); })));
-    keys.setVisibility(View.GONE); add(keys, dp(490), -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+    keys.setVisibility(View.GONE); buildKb();
     eye = new FrameLayout(this); eye.setBackground(glass(20)); eyeWeb = new WebView(this); eyeWeb.getSettings().setJavaScriptEnabled(true); eyeWeb.getSettings().setDomStorageEnabled(true); eyeWeb.getSettings().setMediaPlaybackRequiresUserGesture(false);
     eyeWeb.setWebViewClient(new WebViewClient()); eye.addView(eyeWeb, new FrameLayout.LayoutParams(dp(400), dp(235))); eye.setVisibility(View.GONE); root.addView(eye, new FrameLayout.LayoutParams(-2, -2));
+  }
+  void buildKb() {
+    kw = new Win(); kw.id = "Keyboard"; kw.v = keys; kw.pitch = -12; keys.setPadding(dp(8), dp(4), dp(8), 0);
+    TextView ttl = new TextView(this); ttl.setText("⌨ Keyboard"); ttl.setTextColor(Color.WHITE);
+    keys.addView(row(ttl, button("Smaller", () -> kw.s = Math.max(.5f, kw.s - .15f)), button("Bigger", () -> kw.s = Math.min(2.2f, kw.s + .15f)),
+      button("📌", () -> { kw.lock = !kw.lock; toast(kw.lock ? "Locked" : "Unlocked"); }), button("×", () -> keys.setVisibility(View.GONE))), 0);
+    TextView bar = new TextView(this); bar.setText("▬▬▬"); bar.setTextColor(Color.LTGRAY); bar.setGravity(Gravity.CENTER); keys.addView(bar, new LinearLayout.LayoutParams(-1, dp(26)));
+    world.addView(keys, new FrameLayout.LayoutParams(-2, -2));
   }
   void open0(Win w) { w.v.setVisibility(View.VISIBLE); w.v.bringToFront(); }
   void setDraw(boolean on) { drawing = on; palette.setVisibility(on ? View.VISIBLE : View.GONE); }
@@ -262,7 +279,7 @@ public class Main extends ComponentActivity implements SensorEventListener {
         ImageAnalysis an = new ImageAnalysis.Builder().setTargetResolution(new android.util.Size(960, 540))
           .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888).build();
         an.setAnalyzer(Executors.newSingleThreadExecutor(), img -> {
-          Bitmap bmp = img.toBitmap(); int rot = img.getImageInfo().getRotationDegrees();
+          ImageProxy.PlaneProxy pl = img.getPlanes()[0]; int rs = pl.getRowStride() / 4, iw = img.getWidth(), ih = img.getHeight(); Bitmap bmp = Bitmap.createBitmap(rs, ih, Bitmap.Config.ARGB_8888); pl.getBuffer().rewind(); bmp.copyPixelsFromBuffer(pl.getBuffer()); if (rs != iw) bmp = Bitmap.createBitmap(bmp, 0, 0, iw, ih); int rot = img.getImageInfo().getRotationDegrees();
           if (rot != 0) { Matrix m = new Matrix(); m.postRotate(rot); bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true); }
           img.close();
           long ts = Math.max(lastTs + 1, SystemClock.uptimeMillis()); lastTs = ts;
@@ -279,14 +296,14 @@ public class Main extends ComponentActivity implements SensorEventListener {
   PointF M(PointF c) { return vr ? new PointF(c.x * .5f, root.getHeight() / 2f + (c.y - root.getHeight() / 2f) * .5f) : c; }
   void touch(int action, long down, PointF c) {
     PointF m = M(c); MotionEvent e = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, m.x, m.y, 0);
-    e.setSource(InputDevice.SOURCE_TOUCHSCREEN); root.dispatchTouchEvent(e); e.recycle();
+    e.setSource(InputDevice.SOURCE_TOUCHSCREEN); root.dispatchTouchEvent(e); e.recycle(); if (action == MotionEvent.ACTION_UP) ui.postDelayed(this::hideIme, 150);
   }
   Win under(PointF c) {
-    if (menu.getVisibility() == View.VISIBLE || keys.getVisibility() == View.VISIBLE) return null;
+    if (menu.getVisibility() == View.VISIBLE) return null;
     for (int i = world.getChildCount() - 1; i >= 0; i--) {
       View v = world.getChildAt(i); if (v.getVisibility() != View.VISIBLE) continue;
       float[] p = {c.x, c.y}; Matrix m = new Matrix(); v.getMatrix().invert(m); m.mapPoints(p);
-      if (p[0] >= 0 && p[1] >= 0 && p[0] < v.getWidth() && p[1] < v.getHeight()) for (Win w : wins) if (w.v == v) return w;
+      if (p[0] >= 0 && p[1] >= 0 && p[0] < v.getWidth() && p[1] < v.getHeight()) { if (kw != null && kw.v == v) return kw; for (Win w : wins) if (w.v == v) return w; }
     }
     return null;
   }
@@ -312,7 +329,7 @@ public class Main extends ComponentActivity implements SensorEventListener {
     } else duo = null;
   }
   void release(Hand h, boolean cancel) {
-    if (owner == h) { touch(cancel ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP, h.down, h.c); owner = null; }
+    if (owner == h) { touch(cancel ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP, h.down, h.sc != null ? h.sc : h.c); owner = null; }
     h.mode = 0; h.line = null;
   }
   void gesture(Hand h) {
@@ -324,13 +341,13 @@ public class Main extends ComponentActivity implements SensorEventListener {
       h.at = h.c; h.ps = h.c; h.down = now; h.w = under(h.c); float px = palette.getRight() + dp(8);
       if (drawing && (palette.getVisibility() != View.VISIBLE || h.c.x > px) && h.c.x < root.getWidth() - dp(90)) { h.mode = 3; h.line = new Stroke(); h.line.color = ink; strokes.add(h.line); }
       else if (h.w != null && onBar(h.w, h.c)) startMove(h);
-      else if (owner == null) { h.mode = 1; owner = h; touch(MotionEvent.ACTION_DOWN, h.down, h.c); }
+      else if (owner == null) { h.mode = 1; owner = h; touch(MotionEvent.ACTION_DOWN, h.down, h.c); h.sc = new PointF(h.c.x, h.c.y); h.st = h.sc; ui.postDelayed(pump, 16); }
     }
     if (h.pinch) {
       float ppd = root.getWidth() / 65f; double a = Math.toRadians(roll);
       if (h.mode == 1) {
         if (h.w != null && now - h.down > 600 && dist(h.c, h.ps) < dp(18)) { release(h, true); startMove(h); }
-        else touch(MotionEvent.ACTION_MOVE, h.down, new PointF(h.ps.x + (h.c.x - h.ps.x) * 1.6f, h.ps.y + (h.c.y - h.ps.y) * 1.6f));
+        else h.st = new PointF(h.ps.x + (h.c.x - h.ps.x) * 2f, h.ps.y + (h.c.y - h.ps.y) * 2f);
       } else if (h.mode == 2) {
         float dx = h.c.x - h.x0, dy = h.c.y - h.y0;
         h.w.yaw = h.yaw0 + (float) (dx * Math.cos(a) + dy * Math.sin(a)) / ppd; h.w.pitch = h.pitch0 - (float) (dy * Math.cos(a) - dx * Math.sin(a)) / ppd;
@@ -369,11 +386,13 @@ public class Main extends ComponentActivity implements SensorEventListener {
   }
   void place() {
     for (Win w : wins) {
-      float[] s = screenOf(w.yaw, w.pitch); View v = w.v; float fit = Math.min(1, root.getHeight() / (float) dp(480));
+      float[] s = screenOf(w.yaw, w.pitch); View v = w.v; float fit = Math.min(1, root.getHeight() / (float) dp(540));
       float tx = s[0] - v.getWidth() / 2f, ty = s[1] - v.getHeight() / 2f, sc = w.s * fit;
       if (Math.abs(tx - w.lx) > .4f || Math.abs(ty - w.ly) > .4f || Math.abs(sc - w.ls) > .002f || Math.abs(roll - w.lr) > .05f) { v.setTranslationX(tx); v.setTranslationY(ty); v.setScaleX(sc); v.setScaleY(sc); v.setRotation(roll); w.lx = tx; w.ly = ty; w.ls = sc; w.lr = roll; }
     }
-    if (vr) { Win y = wins.get(0); float[] s = screenOf(y.yaw, y.pitch), H = new float[]{root.getHeight()}; float fit = Math.min(1, H[0] / (float) dp(480));
+    if (keys.getVisibility() == View.VISIBLE) { float[] k = screenOf(kw.yaw, kw.pitch); float f = Math.min(1, root.getHeight() / (float) dp(540)) * kw.s;
+      keys.setTranslationX(k[0] - keys.getWidth() / 2f); keys.setTranslationY(k[1] - keys.getHeight() / 2f); keys.setScaleX(f); keys.setScaleY(f); keys.setRotation(roll); }
+    if (vr) { Win y = wins.get(0); float[] s = screenOf(y.yaw, y.pitch), H = new float[]{root.getHeight()}; float fit = Math.min(1, H[0] / (float) dp(540));
       eye.setVisibility(y.v.getVisibility() == View.VISIBLE ? View.VISIBLE : View.GONE);
       eye.setTranslationX(root.getWidth() / 2f + s[0] * .5f - eye.getWidth() / 2f); eye.setTranslationY(H[0] / 2f + (s[1] - H[0] / 2f) * .5f - eye.getHeight() / 2f);
       eye.setScaleX(y.s * fit * .5f); eye.setScaleY(y.s * fit * .5f); eye.setRotation(roll); }
@@ -390,6 +409,9 @@ public class Main extends ComponentActivity implements SensorEventListener {
       if (frame != null) { float k = Math.max(W / 2 / frame.getWidth(), H / 2 / frame.getHeight()); c.save(); c.clipRect(W / 2, H / 4, W, H * .75f);
         c.translate(W / 2 + (W / 2 - frame.getWidth() * k) / 2, H / 4 + (H / 2 - frame.getHeight() * k) / 2); c.scale(k, k); c.drawBitmap(frame, 0, 0, null); c.restore(); }
       for (float x : new float[]{0, W / 2}) { c.save(); c.translate(x, H / 4); c.scale(.5f, .5f); scene(c); c.restore(); }
+      if (keys.getVisibility() == View.VISIBLE) { float[] k = screenOf(kw.yaw, kw.pitch); float f = Math.min(1, H / dp(540)) * kw.s * .5f;
+        c.save(); c.translate(W / 2 + k[0] * .5f, H / 2 + (k[1] - H / 2) * .5f); c.rotate(roll); c.scale(f, f); c.translate(-keys.getWidth() / 2f, -keys.getHeight() / 2f); keys.draw(c); c.restore(); }
+      if (menu.getVisibility() == View.VISIBLE) { c.save(); c.translate(W * .75f, H / 2); c.scale(.5f, .5f); c.translate(-menu.getWidth() / 2f, -menu.getHeight() / 2f); menu.draw(c); c.restore(); }
     }
     void scene(Canvas c) {
       paint.setStyle(Paint.Style.STROKE);
